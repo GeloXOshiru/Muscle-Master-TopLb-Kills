@@ -1,0 +1,461 @@
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+
+local RemotesEvent = ReplicatedStorage:WaitForChild("RemotesEvent")
+local PunchEvent = RemotesEvent:WaitForChild("PunchEvent")
+local BodyMovement = RemotesEvent:WaitForChild("BodyMovement")
+local AnotherTraining = RemotesEvent:WaitForChild("AnotherTraining")
+
+local killCount = 0
+local hands = {"RightHand", "LeftHand"}
+local handIndex = 1
+
+local killedPlayers = {}
+local skippedPlayers = {}
+
+local function Notify(t, m)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {Title=t, Text=m, Duration=2})
+    end)
+end
+
+-- =====================================================
+-- [ AUTO EQUIP PUNCH ]
+-- =====================================================
+local function AutoEquipPunch()
+    local char = LocalPlayer.Character
+    if not char then return end
+
+    local hum = char:FindFirstChild("Humanoid")
+    if not hum then return end
+
+    -- Check kung naka-equip na
+    for _, obj in pairs(char:GetChildren()) do
+        if obj:IsA("Tool") then
+            local name = obj.Name:lower()
+            if name:find("punch") or name:find("glove") or name:find("fist") or name:find("hand") or name:find("gauntlet") then
+                return -- Naka-equip na, wag na mag-equip ulit
+            end
+        end
+    end
+
+    -- Hanapin sa Backpack
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if backpack then
+        for _, tool in pairs(backpack:GetChildren()) do
+            if tool:IsA("Tool") then
+                local name = tool.Name:lower()
+                if name:find("punch") or name:find("glove") or name:find("fist") or name:find("hand") or name:find("gauntlet") then
+                    pcall(function() hum:EquipTool(tool) end)
+                    print("[AutoEquip] ✅ Equipped: " .. tool.Name)
+                    Notify("👊 EQUIPPED!", tool.Name)
+                    return
+                end
+            end
+        end
+
+        -- Kung walang match sa name, i-equip ang unang Tool sa backpack
+        local firstTool = backpack:FindFirstChildOfClass("Tool")
+        if firstTool then
+            pcall(function() hum:EquipTool(firstTool) end)
+            print("[AutoEquip] ✅ Equipped (fallback): " .. firstTool.Name)
+            Notify("👊 EQUIPPED!", firstTool.Name)
+        end
+    end
+
+    -- Remote fallback
+    local equipRemote = RemotesEvent:FindFirstChild("EquipEvent")
+        or RemotesEvent:FindFirstChild("Equip")
+        or RemotesEvent:FindFirstChild("EquipTool")
+    if equipRemote then
+        pcall(function() equipRemote:FireServer("Punch") end)
+        pcall(function() equipRemote:FireServer(1) end)
+    end
+end
+
+-- Equip agad pag nag-spawn
+task.spawn(function()
+    task.wait(2)
+    AutoEquipPunch()
+end)
+
+-- Auto re-equip loop — bawat 1 segundo
+task.spawn(function()
+    while true do
+        task.wait(1)
+        AutoEquipPunch()
+    end
+end)
+
+-- Re-equip pag nag-respawn ang character
+LocalPlayer.CharacterAdded:Connect(function()
+    task.wait(2)
+    AutoEquipPunch()
+end)
+
+print("[AutoEquip] ✅ AUTO EQUIP PUNCH ACTIVE!")
+Notify("👊 AUTO EQUIP", "Auto Equip Punch Active!")
+
+-- =====================================================
+-- [ HELPER FUNCTIONS ]
+-- =====================================================
+local function PredictPosition(hrp)
+    local vel = hrp.AssemblyLinearVelocity
+    local currentPos = hrp.Position
+    return currentPos + Vector3.new(vel.X * 0.083, 0, vel.Z * 0.083)
+end
+
+local function GetTargetData(tc)
+    local hrp = tc:FindFirstChild("HumanoidRootPart")
+    local hum = tc:FindFirstChild("Humanoid")
+    if not hrp or not hum then return nil end
+
+    local minY, maxY = math.huge, -math.huge
+    for _, part in pairs(tc:GetDescendants()) do
+        if part:IsA("BasePart") and part.Transparency < 1 and part.Name ~= "lookTO" then
+            pcall(function()
+                local pos = part.Position
+                local size = part.Size
+                minY = math.min(minY, pos.Y - size.Y/2)
+                maxY = math.max(maxY, pos.Y + size.Y/2)
+            end)
+        end
+    end
+
+    local centerY = (maxY + minY) / 2
+    local hrpSize = hrp.Size
+    local playerType = "NORMAL"
+    if hrpSize.X <= 0.5 then playerType = "TINY"
+    elseif hrpSize.X >= 5 then playerType = "BIG" end
+
+    return {
+        hrp = hrp,
+        hum = hum,
+        centerY = centerY,
+        totalHeight = maxY - minY,
+        hrpSize = hrpSize,
+        playerType = playerType,
+        lookTO = tc:FindFirstChild("lookTO"),
+        offsetZ = playerType == "TINY" and 0.2 or playerType == "BIG" and 1.5 or 1.0,
+    }
+end
+
+local function ChaseLock(tc, data)
+    local myChar = LocalPlayer.Character
+    local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    if not myRoot or not data then return end
+    local hrp = data.hrp
+    if not hrp then return end
+
+    local targetPos = PredictPosition(hrp)
+    local targetY = data.centerY
+    local finalCF
+
+    if data.lookTO then
+        local lookPos = data.lookTO.Position
+        local hrpPos = hrp.Position
+        local dir = Vector3.new(lookPos.X - hrpPos.X, 0, lookPos.Z - hrpPos.Z)
+        if dir.Magnitude > 0.01 then
+            dir = dir.Unit
+            finalCF = CFrame.new(
+                targetPos.X + dir.X * data.offsetZ,
+                targetY,
+                targetPos.Z + dir.Z * data.offsetZ
+            ) * CFrame.Angles(0, math.atan2(-dir.X, -dir.Z), 0)
+        end
+    end
+
+    if not finalCF then
+        finalCF = CFrame.new(targetPos.X, targetY, targetPos.Z)
+    end
+
+    myRoot.CFrame = finalCF
+end
+
+local function SoftFreeze(tc)
+    pcall(function()
+        local hum = tc:FindFirstChild("Humanoid")
+        local root = tc:FindFirstChild("HumanoidRootPart")
+        if hum then
+            hum.WalkSpeed = 0
+            hum.JumpPower = 0
+            hum.JumpHeight = 0
+        end
+        if root then
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+        end
+    end)
+end
+
+local function Unfreeze(tc)
+    pcall(function()
+        local hum = tc:FindFirstChild("Humanoid")
+        local root = tc:FindFirstChild("HumanoidRootPart")
+        if hum then
+            hum.WalkSpeed = 16
+            hum.JumpPower = 50
+            hum.JumpHeight = 7.2
+        end
+        if root then root.Anchored = false end
+    end)
+end
+
+local function GetBestTarget()
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+
+    local bestKilled = nil
+    local bestKilledDist = math.huge
+    local bestNew = nil
+    local bestNewDist = math.huge
+
+    for _, plr in pairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local tc = plr.Character
+            if tc then
+                local hum = tc:FindFirstChild("Humanoid")
+                local tr = tc:FindFirstChild("HumanoidRootPart")
+                if hum and hum.Health > 0 and tr then
+                    local d = root and (root.Position - tr.Position).Magnitude or 999
+                    if skippedPlayers[plr] then
+                    elseif killedPlayers[plr] then
+                        if d < bestKilledDist then
+                            bestKilledDist = d
+                            bestKilled = {plr=plr, tc=tc, hum=hum, tr=tr}
+                        end
+                    else
+                        if d < bestNewDist then
+                            bestNewDist = d
+                            bestNew = {plr=plr, tc=tc, hum=hum, tr=tr}
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if bestKilled then return bestKilled, "REPEAT"
+    elseif bestNew then return bestNew, "NEW"
+    else
+        local fallback, fallbackDist = nil, math.huge
+        for _, plr in pairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer then
+                local tc = plr.Character
+                if tc then
+                    local hum = tc:FindFirstChild("Humanoid")
+                    local tr = tc:FindFirstChild("HumanoidRootPart")
+                    if hum and hum.Health > 0 and tr then
+                        local d = root and (root.Position - tr.Position).Magnitude or 999
+                        if d < fallbackDist then
+                            fallbackDist = d
+                            fallback = {plr=plr, tc=tc, hum=hum, tr=tr}
+                        end
+                    end
+                end
+            end
+        end
+        return fallback, "FALLBACK"
+    end
+end
+
+local function IsValid(t)
+    if not t then return false end
+    if not t.plr or not t.plr.Parent then return false end
+    if not t.tc or not t.tc.Parent then return false end
+    if not t.hum or t.hum.Health <= 0 then return false end
+    if not t.tc:FindFirstChild("HumanoidRootPart") then return false end
+    return true
+end
+
+local function DoHop()
+    local ok, result = pcall(function()
+        return HttpService:JSONDecode(
+            game:HttpGet(
+                "https://games.roblox.com/v1/games/"
+                ..game.PlaceId
+                .."/servers/Public?sortOrder=Desc&limit=100"
+            )
+        )
+    end)
+    local servers = {}
+    if ok and result and result.data then
+        for _, s in pairs(result.data) do
+            if s.playing and s.playing >= 10 and s.id ~= game.JobId then
+                table.insert(servers, s)
+            end
+        end
+    end
+    if #servers > 0 then
+        table.sort(servers, function(a,b) return a.playing > b.playing end)
+        local picked = servers[math.random(1, math.min(5, #servers))]
+        Notify("🌐 HOPPING!", picked.playing.." players!")
+        task.wait(0.5)
+        pcall(function()
+            TeleportService:TeleportToPlaceInstance(game.PlaceId, picked.id, LocalPlayer)
+        end)
+    else
+        task.wait(0.5)
+        pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
+    end
+end
+
+-- =====================================================
+-- [ GLOBALS ]
+-- =====================================================
+local currentTarget = nil
+local currentData = nil
+local isKilling = false
+local frameCount = 0
+local forceSkip = false
+
+-- =====================================================
+-- [ AUTO PUNCH LOOP ]
+-- =====================================================
+task.spawn(function()
+    while true do
+        local myChar = LocalPlayer.Character
+        local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
+        if myRoot then
+            pcall(function()
+                BodyMovement:FireServer(-0.9848077297210693)
+            end)
+            if currentTarget and IsValid(currentTarget) then
+                handIndex = (handIndex % #hands) + 1
+                pcall(function()
+                    PunchEvent:FireServer(currentTarget.tc, hands[handIndex])
+                end)
+            end
+        end
+        task.wait(0.01)
+    end
+end)
+
+-- =====================================================
+-- [ HEARTBEAT — CHASE + FREEZE ]
+-- =====================================================
+local heartbeatConn = RunService.Heartbeat:Connect(function()
+    if not isKilling then return end
+    if not currentTarget or not IsValid(currentTarget) then
+        isKilling = false
+        return
+    end
+
+    local t = currentTarget
+    local data = currentData
+    if not data then return end
+
+    frameCount = frameCount + 1
+    ChaseLock(t.tc, data)
+
+    if frameCount % 3 == 0 then
+        SoftFreeze(t.tc)
+    end
+end)
+
+-- =====================================================
+-- [ BURST KILL ]
+-- =====================================================
+local function BurstKill(t, targetType)
+    local data = GetTargetData(t.tc)
+    if not data then return false end
+
+    local icon = targetType == "REPEAT" and "🔁" or targetType == "FALLBACK" and "⚠️" or "🆕"
+    print("[AutoPVP] " .. icon .. " " .. t.plr.Name .. " | " .. data.playerType .. " | " .. targetType)
+
+    currentTarget = t
+    currentData = data
+    isKilling = true
+    frameCount = 0
+    forceSkip = false
+
+    local startTime = tick()
+
+    task.spawn(function()
+        task.wait(3)
+        if isKilling and currentTarget == t and IsValid(t) then
+            forceSkip = true
+            print("[AutoPVP] ⏱️ TIMEOUT — Skipping " .. t.plr.Name)
+            Notify("⏭️ SKIP!", t.plr.Name .. " too tanky!")
+        end
+    end)
+
+    local monitorFrame = 0
+    while IsValid(t) and not forceSkip do
+        monitorFrame = monitorFrame + 1
+        if monitorFrame % 60 == 0 then
+            local newData = GetTargetData(t.tc)
+            if newData then currentData = newData end
+        end
+        task.wait(0)
+    end
+
+    isKilling = false
+    currentTarget = nil
+    currentData = nil
+
+    return t.hum and t.hum.Health <= 0
+end
+
+-- =====================================================
+-- [ MAIN LOOP ]
+-- =====================================================
+task.spawn(function()
+    while true do
+        if not LocalPlayer.Character or
+           not LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+            task.wait(0.1)
+            continue
+        end
+
+        local t, targetType = GetBestTarget()
+        if not t then
+            task.wait(0.1)
+            continue
+        end
+
+        local killed = BurstKill(t, targetType)
+        pcall(function() Unfreeze(t.tc) end)
+
+        if killed then
+            killCount = killCount + 1
+            killedPlayers[t.plr] = true
+            skippedPlayers[t.plr] = nil
+            print("[AutoPVP] 💀 KILL #"..killCount.." — "..t.plr.Name)
+            Notify("💀 KILL #"..killCount, t.plr.Name.." ☠️ — Priority na!")
+        elseif forceSkip then
+            skippedPlayers[t.plr] = true
+            killedPlayers[t.plr] = nil
+            print("[AutoPVP] 🚫 BLACKLISTED: "..t.plr.Name)
+            Notify("🚫 BLACKLIST!", t.plr.Name.." — Too tanky!")
+        else
+            print("[AutoPVP] ⚠️ "..t.plr.Name.." nag-leave!")
+            killedPlayers[t.plr] = nil
+            skippedPlayers[t.plr] = nil
+        end
+
+        for plr, _ in pairs(killedPlayers) do
+            if not plr.Parent then killedPlayers[plr] = nil end
+        end
+        for plr, _ in pairs(skippedPlayers) do
+            if not plr.Parent then skippedPlayers[plr] = nil end
+        end
+
+        forceSkip = false
+        task.wait(0)
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(120)
+        DoHop()
+    end
+end)
+
+print("[AutoPVP] ✅ AUTO PUNCH + SMART PRIORITY + AUTO EQUIP ACTIVE!")
+Notify("👊 AUTO PVP", "Auto Punch + Smart Priority + Auto Equip Active! 💀")
